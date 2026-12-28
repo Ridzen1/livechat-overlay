@@ -344,7 +344,8 @@ fn desktop_smoke() -> Result<()> {
     })?;
     app.clean_at = None;
     let before = Instant::now();
-    app.handle(Event::CacheCleared(true))?;
+    app.cleaning = Some(before);
+    app.handle(Event::CacheCleared(before, true))?;
     let hour = Duration::from_secs(3600);
     assert!((before + hour..=Instant::now() + hour).contains(&app.clean_at.unwrap()));
     until(&mut app, &rx, |a| {
@@ -437,7 +438,7 @@ fn late_signals_and_repaired_settings() -> Result<()> {
     app.bus.receive(socket::Event::Message(
         r#"{"type":"play_media","text":"Attente"}"#.into(),
     ));
-    until(&mut app, &rx, |a| a.media_pending)?;
+    until(&mut app, &rx, |a| a.media_pending.is_some())?;
     assert!(!app.active);
     until(&mut app, &rx, |a| a.active).context("Média libéré")?;
     assert!(app.cleaning.is_none() && app.clean_at.is_some());
@@ -555,53 +556,64 @@ fn cache_during_playback_requests() -> Result<()> {
         drain(app)
     };
     // Retenir le rappel pour injecter des arrivées et suppressions dans un ordre déterministe.
+    let deadline = Instant::now() + cache::TIMEOUT;
     app.clean_at = None;
+    app.cleaning = Some(deadline);
+    app.handle(Event::CacheCleared(deadline - cache::TIMEOUT, true))?;
+    assert_eq!(app.cleaning, Some(deadline));
     send(&mut app, "play_media", "1")?;
     send(&mut app, "play_media", "2")?;
     send(&mut app, "delete_media", "1")?;
     app.form(json!("cache"))?;
     assert!(!app.active && app.clean_at.is_none());
-    app.handle(Event::CacheCleared(true))?;
+    app.handle(Event::CacheCleared(deadline, true))?;
     drain(&mut app)?;
     assert_eq!(app.message_id.as_deref(), Some("2"));
     let generation = app.id;
-    app.handle(Event::Message)?;
+    app.handle(Event::Message(1))?;
     app.tick()?;
     assert_eq!(app.id, generation);
     assert!(app.clean_at.unwrap() > Instant::now() + cache::WEEK / 2);
     app.stop()?;
 
-    for action in ["delete", "stop", "shortcut", "preview"] {
+    for action in ["delete", "stop", "shortcut", "preview", "disconnect"] {
         app.clean_at = None;
+        app.cleaning = Some(deadline);
         send(&mut app, "play_media", "3")?;
         match action {
             "delete" => send(&mut app, "delete_media", "3")?,
+            "disconnect" => app.bus.receive(socket::Event::Disconnected),
             "shortcut" => app.bus.send(Event::Action(Action::Stop)),
             _ => app.bus.send(Event::Browser(Page::Config, json!(action))),
         }
-        app.bus.send(Event::CacheCleared(true));
+        app.bus.send(Event::CacheCleared(deadline, true));
         drain(&mut app)?;
         assert!(!app.active, "{action}");
     }
 
     app.clean_at = None;
-    app.bus.send(Event::CacheCleared(true));
+    app.cleaning = Some(deadline);
+    app.bus.send(Event::CacheCleared(deadline, true));
     app.bus.receive(socket::Event::Message(
         r#"{"type":"play_media","messageId":"5","text":"Ancien"}"#.into(),
     ));
     app.bus.send(Event::Action(Action::Stop));
     send(&mut app, "play_media", "6")?;
     assert_eq!(app.message_id.as_deref(), Some("6"));
-    app.stop()?;
+    app.bus.receive(socket::Event::Disconnected);
+    app.bus.receive(socket::Event::Connected);
+    drain(&mut app)?;
+    assert!(!app.active && app.message_id.is_none());
 
     let previous = cache::last_clear_ms(&app.cache_marker).unwrap();
     app.clean_at = None;
+    app.cleaning = Some(deadline);
     send(&mut app, "play_media", "4")?;
     app.expires = Some(Instant::now());
     app.tick()?;
     assert!(!app.active);
     let before = Instant::now();
-    app.handle(Event::CacheCleared(false))?;
+    app.handle(Event::CacheCleared(deadline, false))?;
     drain(&mut app)?;
     assert_eq!(app.message_id.as_deref(), Some("4"));
     assert_eq!(cache::last_clear_ms(&app.cache_marker), Some(previous));
@@ -638,9 +650,10 @@ fn youtube(app: &mut App, events: &mpsc::Receiver<Event>) -> Result<()> {
     )?;
     app.change(Change::Scale(0.3))?;
     app.show(
-        media::parse(
-            r#"{"type":"play_media","url":"https://youtube.com/shorts/M7lc1UVf-VE?t=90"}"#,
-        )
+        media::parse_value(&json!({
+            "type":"play_media", "url":"https://youtube.com/shorts/M7lc1UVf-VE?t=90",
+            "avatar":format!("{}fixture.png", webview::ORIGIN), "text":"Test"
+        }))
         .unwrap(),
     )?;
     until(app, events, |a| a.active && a.expires.is_none()).context("Shorts")?;
@@ -655,6 +668,30 @@ fn youtube(app: &mut App, events: &mpsc::Receiver<Event>) -> Result<()> {
     let portrait = eval(&app.overlay, size)?;
     println!("Shorts {portrait}");
     assert!(portrait[0].as_f64().unwrap() >= 200. && portrait[0].as_f64() < portrait[1].as_f64());
+    app.change(Change::Scale(1.5))?;
+    unsafe {
+        let dpi = GetDpiForWindow(app.desktop.overlay) as i32;
+        SetWindowPos(
+            app.desktop.overlay,
+            None,
+            0,
+            0,
+            1920 * dpi / 96,
+            1080 * dpi / 96,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    app.overlay.resize()?;
+    until(app, events, |a| {
+        eval(&a.overlay, "innerHeight===1080 && avatar.naturalWidth>0").unwrap() == true
+    })?;
+    assert_eq!(
+        eval(
+            &app.overlay,
+            "byId('text').clientHeight >= byId('text').scrollHeight"
+        )?,
+        true
+    );
     app.action(Action::Quieter)?;
     app.change(Change::Format(Format::Landscape))?;
     until(app, events, |a| {
@@ -680,6 +717,12 @@ fn youtube(app: &mut App, events: &mpsc::Receiver<Event>) -> Result<()> {
     until(app, events, |a| {
         eval(&a.overlay, "byId('text').textContent").unwrap() == "Nouveau"
     })?;
+    app.show(
+        media::parse(r#"{"type":"play_media","url":"https://youtu.be/M7lc1UVf-VE"}"#).unwrap(),
+    )?;
+    until(app, events, |a| a.active && a.expires.is_none())?;
+    app.post(json!({"frameFailed":true}))?;
+    until(app, events, |a| !a.active)?;
     Ok(())
 }
 
@@ -861,8 +904,10 @@ async fn livechat_relay() -> Result<()> {
                 client.emit('messageCreate',{...msg,id:'123',content:'!livechat Salut 👋'});
                 client.emit('messageDelete',{id:'123'});
                 client.emit('messageCreate',{...msg,id:'124',content:'Regarde https://youtu.be/M7lc1UVf-VE?t=30 ici'});
-                client.emit('messageCreate',{...msg,id:'125',content:'!livechat Pièce jointe',
+                client.emit('messageCreate',{...msg,id:'125',content:'Pièce jointe',
                     attachments:new Map([['1',{url:'https://example.org/movie',contentType:'video/mp4'}]])});
+                client.emit('messageCreate',{...msg,id:'126',content:'',
+                    attachments:new Map([['1',{url:'https://example.org/voice-message.ogg',contentType:'audio/ogg'}]])});
                 client.emit('shardDisconnect');
             });
             process.stdin.on('end',()=>relay.close());
@@ -878,16 +923,16 @@ async fn livechat_relay() -> Result<()> {
     let mut ws = socket::connect(&url, Some("test-secret")).await?;
     node.stdin.as_mut().unwrap().write_all(b"go\n")?;
     let (bus, rx) = Bus::new();
-    for i in 0..7 {
+    for i in 0..8 {
         let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
             .await?
             .context("Relais interrompu")??;
         bus.receive(socket::Event::Message(frame.into_text()?.to_string()));
         match (i, rx.try_recv()?) {
-            (0 | 6, Event::Connection(Connection::Discord(false)))
+            (0 | 7, Event::Connection(Connection::Discord(false)))
             | (1, Event::Connection(Connection::Discord(true))) => (),
-            (2, Event::Message) => {
-                let chat = bus.latest().unwrap();
+            (2, Event::Message(generation)) => {
+                let chat = bus.latest(generation).unwrap();
                 assert_eq!(chat.message_id.as_deref(), Some("123"));
                 assert_eq!(
                     (chat.author.as_str(), chat.text.as_str()),
@@ -895,13 +940,19 @@ async fn livechat_relay() -> Result<()> {
                 );
             }
             (3, Event::Delete(id)) => assert_eq!(id, "123"),
-            (4, Event::Message) => {
-                let chat = bus.latest().unwrap();
+            (4, Event::Message(generation)) => {
+                let chat = bus.latest(generation).unwrap();
                 assert_eq!(chat.text, "Regarde ici");
                 assert!(matches!(chat.media, Some(Media::YouTube { start: 30, .. })));
             }
-            (5, Event::Message) => {
-                assert!(matches!(bus.latest().unwrap().media, Some(Media::Video(_))))
+            (5, Event::Message(generation)) => {
+                let chat = bus.latest(generation).unwrap();
+                assert_eq!(chat.text, "Pièce jointe");
+                assert!(matches!(chat.media, Some(Media::Video(_))))
+            }
+            (6, Event::Message(generation)) => {
+                let chat = bus.latest(generation).unwrap();
+                assert!(chat.sound && matches!(chat.media, Some(Media::Audio(_))));
             }
             _ => anyhow::bail!("Événement du bot inattendu à l’index {i}"),
         }

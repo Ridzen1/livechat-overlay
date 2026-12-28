@@ -43,7 +43,6 @@ const COMMANDS: &[(Action, Option<VIRTUAL_KEY>, &str)] = &[
 ];
 
 fn command(id: usize) -> Option<Action> {
-    // TrackPopupMenu renvoie zéro si l’utilisateur ferme le menu sans choisir.
     COMMANDS.get(id.checked_sub(1)?).map(|entry| entry.0)
 }
 
@@ -73,6 +72,16 @@ impl Tray {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 added: Cell::new(false),
             };
+            // Continuer à traiter les suppressions Discord pendant que le menu est ouvert.
+            SetMenuInfo(
+                tray.menu,
+                &MENUINFO {
+                    cbSize: size_of::<MENUINFO>() as u32,
+                    fMask: MIM_STYLE,
+                    dwStyle: MNS_MODELESS,
+                    ..Default::default()
+                },
+            )?;
             let mut tip = "Livechat Overlay";
             for (index, &(action, key, label)) in COMMANDS.iter().enumerate() {
                 let id = index + 1;
@@ -122,9 +131,13 @@ impl Tray {
     pub fn event(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<Action> {
         match msg {
             WM_HOTKEY if self.registered.contains(&w.0) => command(w.0),
+            WM_COMMAND if l.0 == 0 => command(w.0),
             TRAY_EVENT if w.0 == 1 => match l.0 as u32 {
                 WM_LBUTTONDBLCLK => Some(Action::Settings),
-                WM_RBUTTONUP => self.popup(),
+                WM_RBUTTONUP => {
+                    self.popup();
+                    None
+                }
                 _ => None,
             },
             _ if msg != 0 && msg == self.taskbar_created => {
@@ -136,16 +149,18 @@ impl Tray {
         }
     }
 
-    fn popup(&self) -> Option<Action> {
+    fn popup(&self) {
         let hwnd = self.data.hWnd;
         let mut point = POINT::default();
         unsafe {
-            GetCursorPos(&mut point).ok()?;
+            if GetCursorPos(&mut point).is_err() {
+                return;
+            }
             // Windows exige le premier plan puis un message pour refermer le menu au clic extérieur.
             let _ = SetForegroundWindow(hwnd);
-            let id = TrackPopupMenu(
+            let _ = TrackPopupMenu(
                 self.menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                TPM_RIGHTBUTTON,
                 point.x,
                 point.y,
                 None,
@@ -153,7 +168,6 @@ impl Tray {
                 None,
             );
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            command(id.0 as usize)
         }
     }
 }
@@ -187,6 +201,8 @@ fn tray_smoke() -> anyhow::Result<()> {
             Ok(crate::Event::Action(Action::Settings))
         ));
         for (i, (action, key, _)) in COMMANDS.iter().enumerate() {
+            SendMessageW(desktop.config, WM_COMMAND, Some(WPARAM(i + 1)), None);
+            assert!(matches!(rx.try_recv(),Ok(crate::Event::Action(a)) if &a==action));
             if key.is_some() {
                 SendMessageW(desktop.config, WM_HOTKEY, Some(WPARAM(i + 1)), None);
                 assert!(

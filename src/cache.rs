@@ -1,7 +1,7 @@
 use std::{
     io::ErrorKind,
     path::Path,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Result;
@@ -44,13 +44,13 @@ pub fn delay(marker: &Path) -> Duration {
     }
 }
 
-pub fn clear(core: &ICoreWebView2, bus: Bus) -> Result<()> {
+pub fn clear(core: &ICoreWebView2, bus: Bus, deadline: Instant) -> Result<()> {
     unsafe {
         let profile = core.cast::<ICoreWebView2_13>()?.Profile()?;
         profile.cast::<ICoreWebView2Profile2>()?.ClearBrowsingData(
             COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
             &ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
-                bus.send(Event::CacheCleared(hr.is_ok()));
+                bus.send(Event::CacheCleared(deadline, hr.is_ok()));
                 Ok(())
             })),
         )?;

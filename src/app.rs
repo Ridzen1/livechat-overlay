@@ -75,7 +75,7 @@ pub struct App {
     clean_at: Option<Instant>,
     cleaning: Option<Instant>,
     view: u64,
-    media_pending: bool,
+    media_pending: Option<u64>,
     settings: Settings,
     revision: u64,
     save_at: Option<Instant>,
@@ -130,7 +130,7 @@ impl App {
             clean_at: Some(clean_at),
             cleaning: None,
             view: 0,
-            media_pending: false,
+            media_pending: None,
             load_failed: settings.is_err(),
             unsaved: false,
             settings: settings.unwrap_or_default(),
@@ -319,18 +319,19 @@ impl App {
             }
         }
         // Sans réponse de WebView2, abandonner pour ne pas retenir les médias.
-        if self.cleaning.is_some_and(|t| t <= now) {
-            self.handle(Event::CacheCleared(false))?;
+        if let Some(deadline) = self.cleaning.filter(|t| *t <= now) {
+            self.handle(Event::CacheCleared(deadline, false))?;
         }
         // Attendre la fin du nettoyage et traiter les commandes d’arrêt déjà reçues.
         if self.recover_at.is_some_and(|t| t <= now) {
             self.recover()?;
         }
-        if self.ready && self.media_pending && self.clean_at.is_some() {
-            self.media_pending = false;
-            if let Some(chat) = self.bus.latest() {
-                self.show(chat)?;
-            }
+        if self.ready
+            && self.clean_at.is_some()
+            && let Some(generation) = self.media_pending.take()
+            && let Some(chat) = self.bus.latest(generation)
+        {
+            self.show(chat)?;
         }
         let mut next = [self.save_at, self.expires, self.recover_at, self.cleaning]
             .into_iter()
@@ -342,10 +343,11 @@ impl App {
         {
             if due <= now {
                 self.clean_at = None;
-                self.cleaning = Some(now + cache::TIMEOUT);
-                next = Some(next.map_or(now + cache::TIMEOUT, |t| t.min(now + cache::TIMEOUT)));
-                if cache::clear(&self.overlay.core, self.bus.clone()).is_err() {
-                    self.bus.send(Event::CacheCleared(false));
+                let deadline = now + cache::TIMEOUT;
+                self.cleaning = Some(deadline);
+                next = Some(next.map_or(deadline, |t| t.min(deadline)));
+                if cache::clear(&self.overlay.core, self.bus.clone(), deadline).is_err() {
+                    self.bus.send(Event::CacheCleared(deadline, false));
                 }
             } else {
                 next = Some(next.map_or(due, |t| t.min(due)));
@@ -362,27 +364,37 @@ impl App {
         self.refresh()
     }
 
+    fn open_settings(&mut self) -> Result<()> {
+        if !self.ready {
+            return Ok(());
+        }
+        if self.config.is_none() {
+            self.config = Some(View::new(
+                &self.env,
+                self.desktop.config,
+                Page::Config,
+                self.bus.clone(),
+                None,
+            )?);
+        }
+        self.desktop.open_settings();
+        if let Some(view) = &self.config {
+            view.focus()?;
+        }
+        Ok(())
+    }
+
     fn action(&mut self, action: Action) -> Result<()> {
         self.reload();
         let step = |v: f64, up| ((v * 100.0).round() + if up { 10.0 } else { -10.0 }) / 100.0;
         let s = &self.settings;
         let (change, label, level) = match action {
             Action::Settings => {
-                if !self.ready {
-                    return Ok(());
-                }
-                if self.config.is_none() {
-                    self.config = Some(View::new(
-                        &self.env,
-                        self.desktop.config,
-                        Page::Config,
-                        self.bus.clone(),
-                        None,
-                    )?);
-                }
-                self.desktop.open_settings();
-                if let Some(view) = &self.config {
-                    view.focus()?;
+                if let Err(error) = self.open_settings() {
+                    eprintln!("[Configuration] {error:#}");
+                    self.config = None;
+                    self.desktop.hide_settings();
+                    self.post(json!({"osd":"CONFIGURATION INDISPONIBLE"}))?;
                 }
                 return Ok(());
             }
@@ -688,11 +700,12 @@ impl App {
             }
             // Signal tardif d’une vue déjà remplacée.
             Event::Browser(Page::Overlay(_), _) | Event::Failed(Page::Overlay(_)) => {}
-            Event::CacheCleared(ok) => {
-                self.cleaning = None;
-                if self.clean_at.is_some() {
+            Event::CacheCleared(deadline, ok) => {
+                // Un ancien nettoyage peut répondre pendant la tentative suivante.
+                if self.cleaning != Some(deadline) {
                     return Ok(());
                 }
+                self.cleaning = None;
                 if ok && cache::record(&self.cache_marker).is_ok() {
                     self.clean_at = Some(Instant::now() + cache::WEEK);
                     self.cache_date()?;
@@ -707,7 +720,7 @@ impl App {
                     self.config_post(json!({"error":true,"status":format!("{reason} Nouvel essai dans une heure.")}))?;
                 }
             }
-            Event::Message => self.media_pending = true,
+            Event::Message(generation) => self.media_pending = Some(generation),
             Event::Delete(id) => {
                 if self.message_id.as_deref() == Some(&id) {
                     self.stop()?;
@@ -716,6 +729,10 @@ impl App {
             Event::Connection(state) => {
                 let previous = self.connection;
                 self.connection = state;
+                // Une suppression Discord pendant la coupure ne sera pas rejouée.
+                if state.offline() && self.message_id.is_some() {
+                    self.stop()?;
+                }
                 self.connection()?;
                 if state == Connection::Unauthorized && previous != state {
                     self.post(json!({"osd":"ACCÈS REFUSÉ · VÉRIFIEZ LIVECHAT_TOKEN"}))?;

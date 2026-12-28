@@ -1,4 +1,8 @@
-use std::{path::Path, sync::mpsc};
+use std::{
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -8,7 +12,7 @@ use windows::{
         Foundation::{HWND, RECT},
         UI::{
             Shell::SHCreateMemStream,
-            WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible},
+            WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible, PostQuitMessage},
         },
     },
     core::{HSTRING, Interface, PCWSTR, PWSTR, w},
@@ -49,6 +53,28 @@ fn asset(page: Page, uri: &str) -> Option<(&'static str, &'static [u8])> {
     }
 }
 
+const CREATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Les rappels COM sont exécutés sur le thread qui crée la vue.
+fn wait_for_creation<T>(rx: mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("Création WebView2 interrompue"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Délai de création WebView2 dépassé"
+        );
+        if !crate::pump(Some(deadline))? {
+            unsafe { PostQuitMessage(0) };
+            anyhow::bail!("Fermeture de Livechat");
+        }
+    }
+}
+
 pub fn environment(folder: &Path) -> Result<ICoreWebView2Environment> {
     anyhow::ensure!(
         std::env::var_os("LIVECHAT_TOKEN").is_none(),
@@ -68,7 +94,7 @@ pub fn environment(folder: &Path) -> Result<ICoreWebView2Environment> {
             })),
         )?;
     }
-    wait_with_pump(rx)??.context("Environnement WebView2 indisponible")
+    wait_for_creation(rx, CREATION_TIMEOUT)??.context("Environnement WebView2 indisponible")
 }
 
 pub struct View {
@@ -118,7 +144,8 @@ impl View {
                     },
                 )),
             )?;
-            let controller = wait_with_pump(rx)??.context("Impossible de créer la vue")?;
+            let controller =
+                wait_for_creation(rx, CREATION_TIMEOUT)??.context("Impossible de créer la vue")?;
             let core = controller.CoreWebView2()?;
             let view = Self {
                 window,
@@ -222,7 +249,7 @@ impl View {
                 &mut token,
             )?;
             core.add_ProcessFailed(
-                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                &ProcessFailedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(args) = args {
                         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                         args.ProcessFailedKind(&mut kind)?;
@@ -232,6 +259,12 @@ impl View {
                                 | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                         ) {
                             bus.send(Event::Failed(page));
+                        } else if kind
+                            == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                            && !private
+                            && let Some(view) = sender
+                        {
+                            view.PostWebMessageAsJson(w!("{\"frameFailed\":true}"))?;
                         }
                     }
                     Ok(())
@@ -350,6 +383,16 @@ impl View {
         }
         Ok(())
     }
+}
+
+#[test]
+fn webview_creation_handles_missing_and_late_callbacks() {
+    let (tx, rx) = mpsc::channel::<u8>();
+    assert!(wait_for_creation(rx, Duration::from_millis(10)).is_err());
+    assert!(tx.send(1).is_err());
+    let (tx, rx) = mpsc::channel();
+    tx.send(2).unwrap();
+    assert_eq!(wait_for_creation(rx, Duration::ZERO).unwrap(), 2);
 }
 
 const INSTAGRAM: &str = r#"

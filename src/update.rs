@@ -65,16 +65,19 @@ fn github_url(raw: &Value) -> Option<String> {
     .then(|| url.into())
 }
 
-fn newer(release: &Value, current: &str) -> Option<Update> {
+fn newer(release: &Value, current: &str) -> Result<Option<Update>> {
     if release["draft"] == true || release["prerelease"] == true {
-        return None;
+        return Ok(None);
     }
-    let tag = release["tag_name"].as_str()?.trim();
-    if parse_version(tag)? <= parse_version(current)? {
-        return None;
+    let tag = release["tag_name"]
+        .as_str()
+        .context("Tag GitHub absent")?
+        .trim();
+    let published = parse_version(tag).context("Tag GitHub non reconnu")?;
+    if published <= parse_version(current).context("Version installée non reconnue")? {
+        return Ok(None);
     }
-    // Uniquement l’exécutable x64 au nom attendu, sinon une archive, sinon la page. Un autre
-    // .exe pourrait viser une autre architecture.
+    // Une release peut aussi contenir les symboles de débogage ou une autre architecture.
     let pick = |wanted: fn(&str) -> bool| {
         release["assets"].as_array()?.iter().find_map(|asset| {
             let usable = wanted(&asset["name"].as_str()?.to_ascii_lowercase())
@@ -83,9 +86,15 @@ fn newer(release: &Value, current: &str) -> Option<Update> {
             usable.then(|| github_url(&asset["browser_download_url"]))?
         })
     };
-    let download =
-        pick(|name| name == "livechat-overlay.exe").or_else(|| pick(|name| name.ends_with(".zip")));
-    Some(Update {
+    let download = pick(|name| name == "livechat-overlay.exe").or_else(|| {
+        pick(|name| {
+            matches!(
+                name,
+                "livechat-overlay-windows-x64.zip" | "livechat-overlay.zip" | "livechat.zip"
+            )
+        })
+    });
+    Ok(Some(Update {
         version: tag.trim_start_matches(['v', 'V']).to_owned(),
         notes: release["body"]
             .as_str()
@@ -98,7 +107,7 @@ fn newer(release: &Value, current: &str) -> Option<Update> {
         url: download
             .or_else(|| github_url(&release["html_url"]))
             .unwrap_or_else(|| PAGE.to_owned()),
-    })
+    }))
 }
 
 async fn latest() -> Result<Value> {
@@ -138,7 +147,7 @@ async fn dialog(text: String, style: MESSAGEBOX_STYLE, open: Option<String>) -> 
         if answer == IDYES
             && let Some(url) = open
         {
-            ShellExecuteW(
+            let result = ShellExecuteW(
                 None,
                 w!("open"),
                 &HSTRING::from(url),
@@ -146,6 +155,16 @@ async fn dialog(text: String, style: MESSAGEBOX_STYLE, open: Option<String>) -> 
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
+            if result.0 as isize <= 32 {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(format!(
+                        "Impossible d’ouvrir le navigateur.\n\nConsultez la page de téléchargement manuellement.\n{PAGE}"
+                    )),
+                    w!("Livechat Overlay"),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                );
+            }
         }
         if com {
             CoUninitialize();
@@ -161,20 +180,15 @@ async fn offer(path: &Path, manual: bool) -> Result<()> {
     } else {
         MESSAGEBOX_STYLE::default()
     };
-    let release = match latest().await {
-        Ok(release) => release,
-        Err(error) if manual => {
-            dialog(
-                "Impossible de vérifier les mises à jour.\n\nVérifiez votre connexion Internet puis réessayez.".into(),
-                MB_OK | MB_ICONERROR | focus,
-                None,
-            )
-            .await;
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
-    let Some(update) = newer(&release, VERSION) else {
+    let release = latest().await.context(
+        "Impossible de vérifier les mises à jour.\n\nVérifiez votre connexion Internet puis réessayez.",
+    )?;
+    let Some(update) = newer(&release, VERSION).with_context(|| {
+        format!(
+            "Numéro de version non reconnu.\n\nConsultez la dernière version sur GitHub.\n{PAGE}"
+        )
+    })?
+    else {
         if manual {
             dialog(
                 format!("Livechat Overlay est à jour.\n\nVersion installée : {VERSION}"),
@@ -222,10 +236,26 @@ async fn offer(path: &Path, manual: bool) -> Result<()> {
 
 pub async fn check(path: &Path, manual: bool) {
     if BUSY.swap(true, Ordering::AcqRel) {
+        if manual {
+            dialog(
+                "Une vérification des mises à jour est déjà en cours.".into(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                None,
+            )
+            .await;
+        }
         return;
     }
     if let Err(error) = offer(path, manual).await {
         eprintln!("[Mise à jour] {error:#}");
+        if manual {
+            dialog(
+                error.to_string(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                None,
+            )
+            .await;
+        }
     }
     BUSY.store(false, Ordering::Release);
 }
@@ -269,30 +299,34 @@ mod tests {
 
     #[test]
     fn only_a_newer_published_release_is_offered() {
-        let update = newer(&release(), "3.0.0").unwrap();
+        let update = newer(&release(), "3.0.0").unwrap().unwrap();
         assert_eq!(
             (update.version.as_str(), update.notes.as_str()),
             ("3.1", "Corrections")
         );
         for current in ["3.1.0", "4.0.0"] {
-            assert_eq!(newer(&release(), current), None);
+            assert_eq!(newer(&release(), current).unwrap(), None);
         }
-        for (key, value) in [
-            ("draft", json!(true)),
-            ("prerelease", json!(true)),
-            ("tag_name", json!("nightly")),
-        ] {
+        for key in ["draft", "prerelease"] {
             let mut release = release();
-            release[key] = value;
-            assert_eq!(newer(&release, "3.0.0"), None, "{key}");
+            release[key] = json!(true);
+            assert_eq!(newer(&release, "3.0.0").unwrap(), None, "{key}");
         }
-        assert_eq!(newer(&json!({"message":"Not Found"}), "3.0.0"), None);
+    }
+
+    #[test]
+    fn unreadable_versions_are_not_reported_as_current() {
+        for tag in [json!("release-3.1.0"), json!("nightly"), json!(null)] {
+            assert!(newer(&json!({"tag_name": tag}), VERSION).is_err());
+        }
+        assert!(newer(&json!({}), VERSION).is_err());
+        assert!(newer(&release(), "unknown").is_err());
     }
 
     #[test]
     fn downloads_prefer_the_executable_and_stay_on_github() {
         let mut release = release();
-        let url = |release: &Value| newer(release, "3.0.0").unwrap().url;
+        let url = |release: &Value| newer(release, "3.0.0").unwrap().unwrap().url;
         assert!(url(&release).ends_with("/livechat-overlay.exe"));
         for (key, value) in [
             ("size", json!(0)),
@@ -306,9 +340,14 @@ mod tests {
             release["assets"][2][key] = value;
             assert!(url(&release).ends_with("/Livechat.zip"), "{key}");
         }
+        release["assets"][2]["size"] = json!(0);
+        release["assets"][0]["name"] = json!("livechat-overlay-arm64.zip");
+        assert!(url(&release).ends_with("/tag/v3.1"));
+        release["assets"][0]["name"] = json!("livechat-overlay-windows-x64.zip");
+        assert!(url(&release).ends_with("/Livechat.zip"));
         release["assets"] = json!([]);
         assert!(url(&release).ends_with("/tag/v3.1"));
-        assert!(!newer(&release, "3.0.0").unwrap().direct);
+        assert!(!newer(&release, "3.0.0").unwrap().unwrap().direct);
         for bad in [
             "http://github.com/a",
             "https://u:p@github.com/a",

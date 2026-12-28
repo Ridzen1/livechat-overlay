@@ -85,9 +85,11 @@ fn image_meta(tag: &str) -> Option<&str> {
     let mut image = false;
     let mut content = None;
     while let Some((key, rest)) = attrs.split_once('=') {
-        let quoted = rest.trim_start();
-        let quote = quoted.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let (value, tail) = quoted[1..].split_once(quote)?;
+        let raw = rest.trim_start();
+        let (value, tail) = match raw.chars().next()? {
+            quote @ ('"' | '\'') => raw[1..].split_once(quote)?,
+            _ => raw.split_once(char::is_whitespace).unwrap_or((raw, "")),
+        };
         attrs = tail;
         if key.trim().eq_ignore_ascii_case("property") {
             image = value == "og:image";
@@ -168,7 +170,7 @@ mod tests {
         let html = format!(
             r#"<meta property="og:video" content="https://media.tenor.com/a.mp4">
             <meta property="og:image" content="https://evil.test/a.gif">
-            <META content='{gif}?a=1&amp;b=2' property='og:image'>"#
+            <META data-rh=true content='{gif}?a=1&amp;b=2' property='og:image'>"#
         );
         assert_eq!(extract(&html, "tenor.com"), Some(format!("{gif}?a=1&b=2")));
         assert!(extract(&html, "gifdb.com").is_none());

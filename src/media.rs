@@ -56,7 +56,9 @@ pub fn parse_value(data: &Value) -> Option<Chat> {
         Value::String(s) if s.trim().is_empty() => None,
         // Sans pièce jointe, le bot Discord met le premier mot dans le champ url.
         Value::String(s)
-            if !s.contains("//") && Url::parse(s.trim_matches(['<', '>'])).is_err() =>
+            if !s.contains("//")
+                && Url::parse(s.strip_suffix(':').unwrap_or(s).trim_matches(['<', '>']))
+                    .is_err() =>
         {
             text = format!("{s} {text}").trim().to_owned();
             None
@@ -525,10 +527,11 @@ mod tests {
             Some("https://cdn.discordapp.com/avatars/123/abc.png?size=128")
         );
         let chat = parse(
-            r#"{"type":"play_media","url":"Regarde","text":"<https://youtu.be/M7lc1UVf-VE?t=30>"}"#,
+            r#"{"type":"play_media","url":"Regarde:","text":"<https://youtu.be/M7lc1UVf-VE?t=30>"}"#,
         )
         .unwrap();
         assert!(matches!(chat.media, Some(Media::YouTube { start: 30, .. })));
+        assert!(chat.text.starts_with("Regarde: "));
         let chat =
             parse(r#"{"type":"play_media","url":"<https://x.com/name/status/123>","text":"ici"}"#)
                 .unwrap();
@@ -582,6 +585,7 @@ mod tests {
     fn unsafe_urls_are_not_treated_as_plain_text_or_avatars() {
         for url in [
             "<javascript:alert(1)>",
+            "javascript:alert(1):",
             "//example.com/path",
             "https://user:pass@example.com/",
             "http://LOCALHOST.",

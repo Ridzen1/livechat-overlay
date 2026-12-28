@@ -42,6 +42,15 @@ enum Connection {
     Unauthorized,
 }
 
+impl Connection {
+    fn offline(self) -> bool {
+        matches!(
+            self,
+            Self::Discord(false) | Self::Reconnecting | Self::Unauthorized
+        )
+    }
+}
+
 enum Event {
     Action(Action),
     Resize,
@@ -49,18 +58,24 @@ enum Event {
     Watch,
     Browser(Page, Value),
     Failed(Page),
-    CacheCleared(bool),
+    CacheCleared(Instant, bool),
     Connection(Connection),
-    Message,
+    Message(u64),
     Delete(String),
     Resolved(u64, Option<media::Media>),
+}
+
+#[derive(Default)]
+struct Pending {
+    chat: Option<media::Chat>,
+    generation: u64,
 }
 
 #[derive(Clone)]
 struct Bus {
     tx: mpsc::Sender<Event>,
     thread: u32,
-    pending: Arc<Mutex<Option<media::Chat>>>,
+    pending: Arc<Mutex<Pending>>,
 }
 
 impl Bus {
@@ -77,12 +92,20 @@ impl Bus {
     }
 
     fn send(&self, event: Event) {
-        // Annuler dès le clic, avant qu’un nouveau message ne puisse remplacer l’ancien.
         if matches!(event, Event::Action(Action::Stop))
             || matches!(&event, Event::Browser(Page::Config, data) if data == "stop" || data == "preview")
+            || matches!(event, Event::Connection(state) if state.offline())
         {
-            self.latest();
+            // Garder l’annulation et sa position dans la file indivisibles.
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.chat = None;
+            self.enqueue(event);
+        } else {
+            self.enqueue(event);
         }
+    }
+
+    fn enqueue(&self, event: Event) {
         if self.tx.send(event).is_ok() {
             unsafe {
                 let _ = PostThreadMessageW(self.thread, WM_APP, WPARAM(0), LPARAM(0));
@@ -109,25 +132,26 @@ impl Bus {
                         if let Some(id) = media::message_id(&data) {
                             let mut pending =
                                 self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                            if pending.as_ref().and_then(|chat| chat.message_id.as_deref())
+                            if pending
+                                .chat
+                                .as_ref()
+                                .and_then(|chat| chat.message_id.as_deref())
                                 == Some(id)
                             {
-                                pending.take();
+                                pending.chat = None;
                             }
-                            self.send(Event::Delete(id.to_owned()));
+                            self.enqueue(Event::Delete(id.to_owned()));
                         }
                     }
                     _ => {
                         // Un seul message en attente, même pendant une rafale.
-                        if let Some(chat) = media::parse_value(&data)
-                            && self
-                                .pending
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .replace(chat)
-                                .is_none()
-                        {
-                            self.send(Event::Message);
+                        if let Some(chat) = media::parse_value(&data) {
+                            let mut pending =
+                                self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            if pending.chat.replace(chat).is_none() {
+                                pending.generation += 1;
+                                self.enqueue(Event::Message(pending.generation));
+                            }
                         }
                     }
                 }
@@ -135,11 +159,13 @@ impl Bus {
         }
     }
 
-    fn latest(&self) -> Option<media::Chat> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+    fn latest(&self, generation: u64) -> Option<media::Chat> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Une ancienne notification ne doit pas consommer le message du lot suivant.
+        if pending.generation != generation {
+            return None;
+        }
+        pending.chat.take()
     }
 }
 
@@ -152,9 +178,9 @@ fn bursts_keep_only_the_last_valid_message() {
         ));
     }
     bus.receive(socket::Event::Message("invalid".into()));
-    assert!(matches!(rx.try_recv(), Ok(Event::Message)));
+    assert!(matches!(rx.try_recv(), Ok(Event::Message(1))));
     assert!(rx.try_recv().is_err());
-    assert_eq!(bus.latest().unwrap().text, "new");
+    assert_eq!(bus.latest(1).unwrap().text, "new");
 }
 
 #[test]
@@ -164,7 +190,7 @@ fn stop_and_preview_cancel_only_earlier_messages() {
         Event::Browser(Page::Config, "stop".into()),
         Event::Browser(Page::Config, "preview".into()),
     ] {
-        let (bus, _rx) = Bus::new();
+        let (bus, rx) = Bus::new();
         let send = |text| {
             bus.receive(socket::Event::Message(
                 serde_json::json!({"type":"play_media","text":text}).to_string(),
@@ -172,9 +198,12 @@ fn stop_and_preview_cancel_only_earlier_messages() {
         };
         send("ancien");
         bus.send(action);
-        assert!(bus.latest().is_none());
         send("nouveau");
-        assert_eq!(bus.latest().unwrap().text, "nouveau");
+        assert!(matches!(rx.try_recv(), Ok(Event::Message(1))));
+        assert!(bus.latest(1).is_none());
+        rx.try_recv().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Message(2))));
+        assert_eq!(bus.latest(2).unwrap().text, "nouveau");
     }
 }
 
@@ -192,8 +221,8 @@ fn bot_control_messages_are_typed_and_cancel_pending_media() {
     ));
     receive(r#"{"type":"play_media","text":"effacé","messageId":"123"}"#);
     receive(r#"{"type":"delete_media","messageId":"123"}"#);
-    assert!(matches!(rx.try_recv(), Ok(Event::Message)));
-    assert!(bus.latest().is_none());
+    assert!(matches!(rx.try_recv(), Ok(Event::Message(1))));
+    assert!(bus.latest(1).is_none());
     assert!(matches!(rx.try_recv(), Ok(Event::Delete(id)) if id == "123"));
 }
 

@@ -111,6 +111,7 @@ async function play(source, token) {
 
 chrome.webview.addEventListener('message', ({ data }) => {
     if (data.ping) send('pong');
+    if (data.frameFailed && media.querySelector('iframe')) send({ id, event: 'error' });
     if ('show' in data) {
         id = data.id;
         clear();
